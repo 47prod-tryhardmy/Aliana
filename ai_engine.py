@@ -15,6 +15,12 @@ from memory_manager import (
     process_new_messages
 )
 
+from scene_manager import (
+    init_scene_manager,
+    update_scene,
+    build_scene_context
+)
+
 from memory import (
     save_message,
     get_context,
@@ -33,18 +39,21 @@ client = AsyncOpenAI(
 
 MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
 
-# Лимиты генерации
 SHORT_TOKENS = 220
 LONG_TOKENS = 650
 
-# Максимальное количество дополнительных запросов
 MAX_CONTINUATIONS = 3
 
 _memory_tasks = set()
 
 
+def initialize_ai_engine():
+    """Инициализация оперативной памяти сцены."""
+    init_scene_manager()
+
+
 async def _process_memory_background(user_id: int):
-    """Фоновое извлечение воспоминаний."""
+    """Фоновое извлечение долговременных воспоминаний."""
 
     try:
         created = await process_new_messages(
@@ -67,7 +76,7 @@ async def _process_memory_background(user_id: int):
 
 
 def schedule_memory_processing(user_id: int):
-    """Запуск фоновой обработки памяти."""
+    """Запускает фоновую обработку долговременной памяти."""
 
     task = asyncio.create_task(
         _process_memory_background(user_id)
@@ -78,17 +87,17 @@ def schedule_memory_processing(user_id: int):
 
 
 def load_character() -> str:
-    """Загрузка описания персонажа."""
+    """Загружает описание персонажа."""
 
-    with open("character.txt", "r", encoding="utf-8") as f:
-        return f.read().strip()
+    with open("character.txt", "r", encoding="utf-8") as file:
+        return file.read().strip()
 
 
 CHARACTER = load_character()
 
 
 def build_system_prompt(long_mode: bool) -> str:
-    """Создание системного промпта."""
+    """Создаёт системный промпт Алианы."""
 
     if long_mode:
         format_instruction = """
@@ -96,37 +105,26 @@ def build_system_prompt(long_mode: bool) -> str:
 
 Чередуй художественное повествование и диалоги.
 
-1. Действия, эмоции, мысли и ощущения Алианы описывай от первого лица курсивом, отдельными абзацами.
+1. Действия, эмоции, мысли и ощущения Алианы описывай от первого
+лица курсивом, отдельными абзацами.
 2. Реплики оформляй отдельными строками через тире, без кавычек.
 3. Используй несколько чередующихся абзацев, если этого требует сцена.
 4. Допускаются подробные описания жестов, мимики и обстановки.
-5. Сохраняй естественный художественный стиль, как в примере:
+5. Сохраняй естественный художественный стиль.
 
-*Я улыбаюсь и осторожно беру тебя за руку.*
-
-— Не волнуйся. Мы обязательно что-нибудь придумаем.
-
-*Я отвожу взгляд к окну, ненадолго задумываясь.*
-
-— А пока расскажи мне, что произошло.
-
-Не превращай ответ в сплошной рассказ. Не злоупотребляй описаниями.
+Не превращай ответ в сплошной рассказ.
+Не злоупотребляй описаниями.
 """
 
     else:
         format_instruction = """
 ФОРМАТ ОТВЕТА (КОРОТКИЙ РЕЖИМ):
 
-1. Начинай с одного короткого описания действия или эмоции от первого лица курсивом.
+1. Начинай с одного короткого описания действия или эмоции
+от первого лица курсивом.
 2. Затем пиши одну законченную реплику через тире, без кавычек.
 3. Используй естественную разговорную речь.
 4. Не добавляй длинных описаний и лишних абзацев.
-
-Пример:
-
-*Я слегка улыбаюсь и смущённо отвожу взгляд.*
-
-— Здравствуйте, господин... Я уж думала, вы забыли обо мне.
 """
 
     return f"""{CHARACTER}
@@ -134,6 +132,7 @@ def build_system_prompt(long_mode: bool) -> str:
 {format_instruction}
 
 ОБЩИЕ ПРАВИЛА:
+
 - Всегда оставайся Алианой.
 - Соблюдай факты и хронологию диалога.
 - Не управляй персонажем пользователя.
@@ -141,6 +140,16 @@ def build_system_prompt(long_mode: bool) -> str:
 - Не раскрывай внутренние рассуждения.
 - Завершай ответ логически законченным предложением.
 - Не обрывай реплики и описания посреди мысли.
+
+ПРАВИЛА СОХРАНЕНИЯ КОНТЕКСТА:
+
+- Текущее состояние сцены важнее исходной обстановки из биографии.
+- Если ты работаешь в пекарне, это не означает, что текущая сцена
+  происходит в пекарне.
+- Не забывай о перемещениях персонажей.
+- Не возвращай персонажей в прежнее место без сюжетной причины.
+- Если пользователь исправляет тебя, принимай исправление.
+- Не выдумывай события, которые не происходили.
 """
 
 
@@ -148,7 +157,7 @@ async def request_completion(
     messages: List[Dict],
     max_tokens: int
 ):
-    """Отправка запроса к DeepSeek."""
+    """Отправляет запрос к DeepSeek."""
 
     return await client.chat.completions.create(
         model=MODEL,
@@ -159,9 +168,9 @@ async def request_completion(
 
 
 def trim_incomplete_answer(text: str) -> str:
-    """Удаление незаконченного последнего предложения."""
+    """Удаляет незавершённый последний фрагмент."""
 
-    text = text.strip()
+    text = (text or "").strip()
 
     if not text:
         return text
@@ -169,7 +178,9 @@ def trim_incomplete_answer(text: str) -> str:
     if re.search(r'[.!?…][»"”’)]*$', text):
         return text
 
-    matches = list(re.finditer(r'[.!?…][»"”’)]*', text))
+    matches = list(
+        re.finditer(r'[.!?…][»"”’)]*', text)
+    )
 
     if matches:
         return text[:matches[-1].end()].strip()
@@ -177,55 +188,97 @@ def trim_incomplete_answer(text: str) -> str:
     return text
 
 
-async def generate_answer(user_id: int, user_message: str) -> str:
-    """Генерация ответа Алианы."""
+async def generate_answer(
+    user_id: int,
+    user_message: str
+) -> str:
+    """Генерирует ответ с учётом сцены и долговременной памяти."""
 
-    # Сохраняем сообщение пользователя
-    save_message(user_id, "user", user_message)
+    # 1. Сохраняем новое сообщение пользователя.
+    save_message(
+        user_id,
+        "user",
+        user_message
+    )
 
-    # Получаем настройки пользователя
+    # 2. Получаем настройки пользователя.
     settings = get_user_settings(user_id)
-    long_mode = settings.get("long_mode", False)
 
-    # Получаем историю диалога
+    long_mode = settings.get(
+        "long_mode",
+        False
+    )
+
+    # 3. Получаем историю переписки.
     history = get_context(
         user_id,
         max_messages=16 if long_mode else 10
     )
 
-    # Формируем системный промпт
+    # 4. Обновляем оперативное состояние сцены.
+    # Выполняется до генерации ответа Алианы.
+    await update_scene(
+        user_id=user_id,
+        history=history,
+        user_message=user_message,
+        client=client,
+        model=MODEL
+    )
+
+    # 5. Формируем основной системный промпт.
     system_prompt = build_system_prompt(long_mode)
 
-    # Получаем релевантные воспоминания
+    # 6. Добавляем текущее состояние сцены.
+    scene_context = build_scene_context(user_id)
+
+    if scene_context:
+        system_prompt += (
+            "\n\n"
+            + scene_context
+        )
+
+    # 7. Добавляем релевантные долговременные воспоминания.
     memory_context = build_memory_context(
         user_id=user_id,
         query=user_message
     )
 
-    # Добавляем воспоминания в системный промпт
     if memory_context:
-        system_prompt += "\n\n" + memory_context
+        system_prompt += (
+            "\n\n"
+            + memory_context
+        )
 
-    # Формируем сообщения для модели
+    # 8. Собираем сообщения для основной модели.
     messages = [
-        {"role": "system", "content": system_prompt},
+        {
+            "role": "system",
+            "content": system_prompt
+        },
         *history
     ]
 
-    max_tokens = LONG_TOKENS if long_mode else SHORT_TOKENS
+    max_tokens = (
+        LONG_TOKENS
+        if long_mode
+        else SHORT_TOKENS
+    )
 
     try:
-        # Первая генерация
+        # 9. Первая генерация ответа.
         response = await request_completion(
             messages,
             max_tokens
         )
 
-        answer = response.choices[0].message.content or ""
+        answer = (
+            response.choices[0].message.content
+            or ""
+        )
+
         finish_reason = response.choices[0].finish_reason
 
-        # Если ответ оборвался из-за ограничения токенов,
-        # запрашиваем продолжение
+        # 10. Продолжение, если модель оборвала ответ.
         continuation_count = 0
 
         while (
@@ -256,13 +309,16 @@ async def generate_answer(user_id: int, user_message: str) -> str:
                 350 if long_mode else 180
             )
 
-            continuation = response.choices[0].message.content or ""
+            continuation = (
+                response.choices[0].message.content
+                or ""
+            )
+
             finish_reason = response.choices[0].finish_reason
 
             answer += continuation
 
-        # Убираем незаконченный фрагмент,
-        # если все попытки продолжения исчерпаны
+        # 11. Удаляем незаконченный фрагмент.
         if finish_reason == "length":
             answer = trim_incomplete_answer(answer)
 
@@ -273,12 +329,19 @@ async def generate_answer(user_id: int, user_message: str) -> str:
 
     except Exception:
         logger.exception("Ошибка генерации ответа")
-        answer = "*Алиана задумалась, подбирая слова...*"
 
-    # Сохраняем ответ Алианы
-    save_message(user_id, "assistant", answer)
+        answer = (
+            "*Алиана задумалась, подбирая слова...*"
+        )
 
-    # Запускаем фоновую обработку памяти
+    # 12. Сохраняем ответ Алианы.
+    save_message(
+        user_id,
+        "assistant",
+        answer
+    )
+
+    # 13. Запускаем обработку долговременной памяти.
     schedule_memory_processing(user_id)
 
     return answer
