@@ -1,96 +1,108 @@
-# memory_manager.py
-"""
-Автоматическое управление долгосрочной памятью Алианы.
-
-Ответственность модуля:
-- получать новые, ещё не обработанные сообщения;
-- извлекать из них устойчивые факты и значимые события через DeepSeek;
-- сохранять воспоминания в существующую SQLite-базу;
-- не смешивать реальные сведения о пользователе и события мира Астерион;
-- подбирать воспоминания и сводки для контекста генерации.
-
-Модуль не создаёт собственное подключение к API: клиент и модель
-передаются ему из ai_engine.py. Это исключает дублирование настроек API.
-"""
-
-import asyncio
-import json
-import logging
-import re
-from typing import Any, Dict, List, Optional
-
-from memory import (
-    get_connection,
-    get_messages_since,
-    get_memories,
-    get_latest_summaries,
-    save_memory,
-    search_memories,
-    mark_memories_accessed,
-)
-
-logger = logging.getLogger(__name__)
-
-# Сколько новых сообщений максимум анализировать за один запрос.
-EXTRACTION_BATCH_SIZE = 40
-
-# Ограничение количества воспоминаний, извлекаемых за один вызов.
-MAX_MEMORIES_PER_BATCH = 8
-
-# Сколько воспоминаний передавать в контекст одного ответа.
-DEFAULT_RETRIEVAL_LIMIT = 8
-
-ALLOWED_MEMORY_TYPES = {
-    "fact",
-    "event",
-    "preference",
-    "promise",
-    "relationship",
-    "goal",
-    "other",
-}
-
-ALLOWED_SCOPES = {"USER", "STORY", "ALIANA"}
-
-# Слова, которые почти никогда не помогают искать воспоминания.
-STOP_WORDS = {
-    "это", "как", "что", "для", "или", "при", "над", "под",
-    "его", "её", "ему", "мне", "меня", "мной", "тебе", "тебя",
-    "твой", "твоя", "твое", "моя", "мой", "мое", "они", "она",
-    "оно", "они", "быть", "был", "была", "были", "будет",
-    "есть", "нет", "уже", "ещё", "еще", "только", "очень",
-    "просто", "потом", "сейчас", "тогда", "здесь", "там",
-    "этот", "эта", "эти", "того", "тому", "когда", "если",
-    "потому", "чтобы", "может", "можно", "нужно", "хочу",
-    "хотел", "хотела", "сказал", "сказала", "рассказал",
-    "рассказала", "спросил", "спросила",
-}
-
-# Защита от одновременной обработки новых сообщений одного пользователя.
-_user_locks: Dict[int, asyncio.Lock] = {}
+    return result[:8]
 
 
-def init_memory_manager() -> None:
+def retrieve_memories(
+    user_id: int,
+    query: str,
+    limit: int = DEFAULT_RETRIEVAL_LIMIT,
+) -> List[Dict[str, Any]]:
     """
-    Создаёт служебную таблицу менеджера памяти.
+    Подбирает воспоминания по текущему сообщению.
 
-    Таблица хранит ID последнего обработанного сообщения для каждого
-    пользователя. Существующие таблицы и данные не изменяются.
+    Поиск выполняется в Python через casefold(), чтобы корректно
+    обрабатывать русский текст: встроенная SQLite LOWER() не выполняет
+    полноценное преобразование регистра для кириллицы.
     """
 
-    with get_connection() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS memory_processing_state (
-                user_id INTEGER PRIMARY KEY,
-                last_processed_message_id INTEGER NOT NULL DEFAULT 0,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-            """
+    terms = _extract_search_terms(query)
+    all_memories = get_memories(user_id, limit=1000)
+
+    if terms:
+        scored = []
+        for item in all_memories:
+            content = item["content"].casefold()
+            matched = sum(1 for term in terms if term in content)
+            if matched:
+                scored.append((matched, item))
+
+        scored.sort(
+            key=lambda pair: (
+                pair[0],
+                pair[1]["importance"],
+                pair[1]["confidence"],
+            ),
+            reverse=True,
         )
+        memories = [item for _, item in scored[:limit]]
+    else:
+        memories = sorted(
+            all_memories,
+            key=lambda item: (item["importance"], item["confidence"]),
+            reverse=True,
+        )[:limit]
 
-    logger.info("Менеджер автоматической памяти инициализирован")
+    # Если совпадений нет, используем наиболее важные воспоминания
+    # как резервный контекст, чтобы не терять ключевые сведения.
+    if not memories:
+        memories = sorted(
+            all_memories,
+            key=lambda item: (item["importance"], item["confidence"]),
+            reverse=True,
+        )[:min(5, limit)]
+
+    if memories:
+        mark_memories_accessed([item["id"] for item in memories])
+
+    return memories
 
 
-def _get_last_processed_id(user_id: int) -> int:
-    with get_connection() as conn:
+def build_memory_context(
+    user_id: int,
+    query: str,
+    memory_limit: int = DEFAULT_RETRIEVAL_LIMIT,
+    summary_limit: int = 3,
+) -> str:
+    """
+    Формирует текстовый блок памяти для системного контекста AI.
+
+    Возвращает пустую строку, если подходящей информации нет.
+    """
+
+    memories = retrieve_memories(
+        user_id=user_id,
+        query=query,
+        limit=memory_limit,
+    )
+
+    summaries = get_latest_summaries(
+        user_id,
+        limit=summary_limit,
+    )
+
+    if not memories and not summaries:
+        return ""
+
+    sections = [
+        "ДОЛГОСРОЧНАЯ ПАМЯТЬ АЛИАНЫ",
+        "Используй эти сведения только если они относятся к текущему разговору.",
+        "Не выдумывай воспоминания и не смешивай реальные факты с сюжетом.",
+    ]
+
+    if memories:
+        sections.append("\nВАЖНЫЕ ВОСПОМИНАНИЯ:")
+
+        for item in memories:
+            sections.append(
+                f'- [{item["memory_type"]}; '
+                f'важность {item["importance"]}/5; '
+                f'уверенность {item["confidence"]:.2f}] '
+                f'{item["content"]}'
+            )
+
+    if summaries:
+        sections.append("\nСВОДКИ ПРЕДЫДУЩИХ ДИАЛОГОВ:")
+
+        for item in reversed(summaries):
+            sections.append(f'- {item["summary"]}')
+
+    return "\n".join(sections)
