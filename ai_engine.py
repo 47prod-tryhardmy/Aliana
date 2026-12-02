@@ -9,6 +9,12 @@ from typing import List, Dict
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
+import asyncio
+
+from memory_manager import (
+    build_memory_context,
+    process_new_messages
+)
 from memory import save_message, get_context, get_user_settings
 
 load_dotenv()
@@ -29,6 +35,44 @@ LONG_TOKENS = 650
 
 # Максимальное количество дополнительных запросов
 MAX_CONTINUATIONS = 3
+
+_memory_tasks = set()
+
+
+async def _process_memory_background(user_id: int):
+    """Фоновое извлечение воспоминаний."""
+
+    try:
+        created = await process_new_messages(
+            user_id=user_id,
+            client=client,
+            model=MODEL
+        )
+
+        if created:
+            logger.info(
+                "Создано новых воспоминаний: %s",
+                created
+            )
+
+    except Exception:
+        logger.exception(
+            "Ошибка фоновой обработки памяти пользователя %s",
+            user_id
+        )
+
+
+def schedule_memory_processing(user_id: int):
+    """Запуск фоновой обработки памяти."""
+
+    task = asyncio.create_task(
+        _process_memory_background(user_id)
+    )
+
+    _memory_tasks.add(task)
+    task.add_done_callback(_memory_tasks.discard)
+
+
 
 
 def load_character() -> str:
@@ -147,6 +191,14 @@ async def generate_answer(user_id: int, user_message: str) -> str:
     )
 
     system_prompt = build_system_prompt(long_mode)
+    memory_context = build_memory_context(
+    user_id=user_id,
+    query=user_message
+    )
+
+if memory_context:
+    system_prompt += "\n\n" + memory_context
+    
 
     messages = [
         {"role": "system", "content": system_prompt},
@@ -217,5 +269,6 @@ async def generate_answer(user_id: int, user_message: str) -> str:
         answer = " *Алиана задумалась, подбирая слова...*"
 
     save_message(user_id, "assistant", answer)
-
+    schedule_memory_processing(user_id)
+    
     return answer
