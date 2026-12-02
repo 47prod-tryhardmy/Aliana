@@ -4,6 +4,7 @@ import asyncio
 import os
 import logging
 
+from scene_manager import init_scene_manager, clear_scene
 from memory_manager import init_memory_manager
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
@@ -129,7 +130,8 @@ async def reset_callback(query: CallbackQuery):
     if query.data == "reset_confirm":
 
         clear_memory(query.from_user.id)
-
+        clear_scene(user_id)
+        
         await query.message.delete()
 
         await send_welcome(query.message.chat.id)
@@ -249,6 +251,7 @@ async def main():
 
     init_db()
     init_memory_manager()
+    init_scene_manager()
     
     logger.info("Fantasy Novel Bot запущен!")
 
