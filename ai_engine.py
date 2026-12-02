@@ -4,18 +4,22 @@
 import os
 import re
 import logging
+import asyncio
 from typing import List, Dict
 
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
-import asyncio
-
 from memory_manager import (
     build_memory_context,
     process_new_messages
 )
-from memory import save_message, get_context, get_user_settings
+
+from memory import (
+    save_message,
+    get_context,
+    get_user_settings
+)
 
 load_dotenv()
 
@@ -73,10 +77,9 @@ def schedule_memory_processing(user_id: int):
     task.add_done_callback(_memory_tasks.discard)
 
 
-
-
 def load_character() -> str:
     """Загрузка описания персонажа."""
+
     with open("character.txt", "r", encoding="utf-8") as f:
         return f.read().strip()
 
@@ -98,7 +101,7 @@ def build_system_prompt(long_mode: bool) -> str:
 3. Используй несколько чередующихся абзацев, если этого требует сцена.
 4. Допускаются подробные описания жестов, мимики и обстановки.
 5. Сохраняй естественный художественный стиль, как в примере:
-   
+
 *Я улыбаюсь и осторожно беру тебя за руку.*
 
 — Не волнуйся. Мы обязательно что-нибудь придумаем.
@@ -163,12 +166,9 @@ def trim_incomplete_answer(text: str) -> str:
     if not text:
         return text
 
-    # Если текст уже заканчивается знаком завершения,
-    # дополнительная обрезка не нужна.
     if re.search(r'[.!?…][»"”’)]*$', text):
         return text
 
-    # Находим последнее завершённое предложение.
     matches = list(re.finditer(r'[.!?…][»"”’)]*', text))
 
     if matches:
@@ -180,26 +180,33 @@ def trim_incomplete_answer(text: str) -> str:
 async def generate_answer(user_id: int, user_message: str) -> str:
     """Генерация ответа Алианы."""
 
+    # Сохраняем сообщение пользователя
     save_message(user_id, "user", user_message)
 
+    # Получаем настройки пользователя
     settings = get_user_settings(user_id)
     long_mode = settings.get("long_mode", False)
 
+    # Получаем историю диалога
     history = get_context(
         user_id,
         max_messages=16 if long_mode else 10
     )
 
+    # Формируем системный промпт
     system_prompt = build_system_prompt(long_mode)
+
+    # Получаем релевантные воспоминания
     memory_context = build_memory_context(
-    user_id=user_id,
-    query=user_message
+        user_id=user_id,
+        query=user_message
     )
 
-if memory_context:
-    system_prompt += "\n\n" + memory_context
-    
+    # Добавляем воспоминания в системный промпт
+    if memory_context:
+        system_prompt += "\n\n" + memory_context
 
+    # Формируем сообщения для модели
     messages = [
         {"role": "system", "content": system_prompt},
         *history
@@ -218,7 +225,7 @@ if memory_context:
         finish_reason = response.choices[0].finish_reason
 
         # Если ответ оборвался из-за ограничения токенов,
-        # запрашиваем продолжение.
+        # запрашиваем продолжение
         continuation_count = 0
 
         while (
@@ -254,21 +261,24 @@ if memory_context:
 
             answer += continuation
 
-        # Убираем возможный незаконченный фрагмент,
-        # если все попытки продолжения исчерпаны.
+        # Убираем незаконченный фрагмент,
+        # если все попытки продолжения исчерпаны
         if finish_reason == "length":
             answer = trim_incomplete_answer(answer)
 
         answer = answer.strip()
 
         if not answer:
-            answer = " *Алиана ненадолго задумалась.*"
+            answer = "*Алиана ненадолго задумалась.*"
 
     except Exception:
         logger.exception("Ошибка генерации ответа")
-        answer = " *Алиана задумалась, подбирая слова...*"
+        answer = "*Алиана задумалась, подбирая слова...*"
 
+    # Сохраняем ответ Алианы
     save_message(user_id, "assistant", answer)
+
+    # Запускаем фоновую обработку памяти
     schedule_memory_processing(user_id)
-    
+
     return answer
