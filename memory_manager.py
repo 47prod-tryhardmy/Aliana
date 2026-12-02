@@ -1,23 +1,22 @@
-# memory_manager.py
+
 """
 Автоматическое управление долгосрочной памятью Алианы.
 
 Ответственность модуля:
 - получать новые, ещё не обработанные сообщения;
-- извлекать из них устойчивые факты и значимые события через DeepSeek;
-- сохранять воспоминания в существующую SQLite-базу;
-- не смешивать реальные сведения о пользователе и события мира Астерион;
-- подбирать воспоминания и сводки для контекста генерации.
+- извлекать устойчивые факты и значимые события через DeepSeek;
+- сохранять воспоминания в SQLite;
+- разделять реальные сведения о пользователе и события мира Астерион;
+- подбирать только релевантные воспоминания и сводки.
 
-Модуль не создаёт собственное подключение к API: клиент и модель
-передаются ему из ai_engine.py. Это исключает дублирование настроек API.
+Клиент API передаётся из ai_engine.py.
 """
 
 import asyncio
 import json
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from memory import (
     get_connection,
@@ -25,7 +24,6 @@ from memory import (
     get_memories,
     get_latest_summaries,
     save_memory,
-    search_memories,
     mark_memories_accessed,
 )
 
@@ -39,6 +37,9 @@ MAX_MEMORIES_PER_BATCH = 8
 
 # Сколько воспоминаний передавать в контекст одного ответа.
 DEFAULT_RETRIEVAL_LIMIT = 8
+
+# Сколько последних сводок проверять на релевантность.
+SUMMARY_SEARCH_LIMIT = 20
 
 ALLOWED_MEMORY_TYPES = {
     "fact",
@@ -57,14 +58,32 @@ STOP_WORDS = {
     "это", "как", "что", "для", "или", "при", "над", "под",
     "его", "её", "ему", "мне", "меня", "мной", "тебе", "тебя",
     "твой", "твоя", "твое", "моя", "мой", "мое", "они", "она",
-    "оно", "они", "быть", "был", "была", "были", "будет",
-    "есть", "нет", "уже", "ещё", "еще", "только", "очень",
-    "просто", "потом", "сейчас", "тогда", "здесь", "там",
-    "этот", "эта", "эти", "того", "тому", "когда", "если",
-    "потому", "чтобы", "может", "можно", "нужно", "хочу",
-    "хотел", "хотела", "сказал", "сказала", "рассказал",
-    "рассказала", "спросил", "спросила",
+    "оно", "быть", "был", "была", "были", "будет", "есть",
+    "нет", "уже", "ещё", "еще", "только", "очень", "просто",
+    "потом", "сейчас", "тогда", "здесь", "там", "этот", "эта",
+    "эти", "того", "тому", "когда", "если", "потому", "чтобы",
+    "может", "можно", "нужно", "хочу", "хотел", "хотела",
+    "сказал", "сказала", "рассказал", "рассказала",
+    "спросил", "спросила", "расскажи", "пожалуйста",
+    "помнишь", "вспомни", "скажи", "назови",
 }
+
+# Упрощённые окончания русского языка.
+# Нужны для сопоставления распространённых словоформ,
+# а не для полноценного морфологического анализа.
+RUSSIAN_SUFFIXES = sorted(
+    {
+        "иями", "ями", "ами", "иями", "ого", "ему",
+        "ыми", "ими", "ее", "ие", "ые", "ое",
+        "ей", "ий", "ый", "ой", "ая", "яя",
+        "ою", "ею", "ую", "юю", "ам", "ям",
+        "ах", "ях", "ов", "ев", "ей", "ом",
+        "ем", "ым", "им", "а", "я", "ы", "и",
+        "у", "ю", "е", "о", "ь",
+    },
+    key=len,
+    reverse=True,
+)
 
 # Защита от одновременной обработки новых сообщений одного пользователя.
 _user_locks: Dict[int, asyncio.Lock] = {}
@@ -75,7 +94,7 @@ def init_memory_manager() -> None:
     Создаёт служебную таблицу менеджера памяти.
 
     Таблица хранит ID последнего обработанного сообщения для каждого
-    пользователя. Существующие таблицы и данные не изменяются.
+    пользователя.
     """
 
     with get_connection() as conn:
@@ -143,6 +162,7 @@ def _build_extraction_prompt(messages: List[Dict[str, Any]]) -> str:
 
     for item in messages:
         role = "ПОЛЬЗОВАТЕЛЬ" if item["role"] == "user" else "АЛИАНА"
+
         conversation.append(
             f'ID сообщения: {item["id"]}\n'
             f'Автор: {role}\n'
@@ -237,7 +257,13 @@ def _parse_json_response(raw_text: str) -> Dict[str, Any]:
 
     text = (raw_text or "").strip()
 
-    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"^```(?:json)?\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+
     text = re.sub(r"\s*```$", "", text)
 
     start = text.find("{")
@@ -257,7 +283,7 @@ def _normalize_content(content: str) -> str:
 
 def _prepare_memory(
     item: Dict[str, Any],
-    user_message_ids: set,
+    user_message_ids: Set[int],
 ) -> Optional[Dict[str, Any]]:
     """Проверяет и нормализует одно воспоминание."""
 
@@ -265,19 +291,22 @@ def _prepare_memory(
         return None
 
     scope = str(item.get("scope", "")).upper().strip()
+
     if scope not in ALLOWED_SCOPES:
         return None
 
-    memory_type = str(item.get("memory_type", "other")).strip()
+    memory_type = str(
+        item.get("memory_type", "other")
+    ).strip()
+
     if memory_type not in ALLOWED_MEMORY_TYPES:
         memory_type = "other"
 
     content = str(item.get("content", "")).strip()
+
     if not content:
         return None
 
-    # Не допускаем сохранение воспоминаний без подтверждённого
-    # сообщения пользователя-источника.
     source_id = item.get("source_message_id")
 
     try:
@@ -303,11 +332,12 @@ def _prepare_memory(
     confidence = max(0.0, min(1.0, confidence))
 
     event_at = item.get("event_at")
+
     if event_at is not None:
         event_at = str(event_at).strip() or None
 
-    # Scope хранится в content, поскольку исходная таблица memories
-    # пока не имеет отдельного столбца scope.
+    # Scope пока хранится внутри content.
+    # Отдельный столбец БД будет рассматриваться на следующем этапе.
     scoped_content = f"[{scope}] {content}"
 
     return {
@@ -325,11 +355,7 @@ async def extract_memories(
     client: Any,
     model: str,
 ) -> List[Dict[str, Any]]:
-    """
-    Извлекает воспоминания из переданного фрагмента переписки.
-
-    client — существующий AsyncOpenAI-клиент из ai_engine.py.
-    """
+    """Извлекает воспоминания из переданного фрагмента переписки."""
 
     if not messages:
         return []
@@ -356,7 +382,10 @@ async def extract_memories(
                     "Возвращай только JSON."
                 ),
             },
-            {"role": "user", "content": prompt},
+            {
+                "role": "user",
+                "content": prompt,
+            },
         ],
         temperature=0.1,
         max_tokens=1400,
@@ -366,6 +395,7 @@ async def extract_memories(
     data = _parse_json_response(raw_text)
 
     raw_memories = data.get("memories", [])
+
     if not isinstance(raw_memories, list):
         raise ValueError("Поле memories должно быть массивом")
 
@@ -373,6 +403,7 @@ async def extract_memories(
 
     for item in raw_memories[:MAX_MEMORIES_PER_BATCH]:
         memory = _prepare_memory(item, user_message_ids)
+
         if memory:
             prepared.append(memory)
 
@@ -384,14 +415,7 @@ async def process_new_messages(
     client: Any,
     model: str,
 ) -> int:
-    """
-    Обрабатывает новые сообщения пользователя и сохраняет воспоминания.
-
-    Возвращает количество созданных воспоминаний.
-
-    При ошибке API указатель обработки не передвигается:
-    сообщения можно будет безопасно обработать повторно.
-    """
+    """Обрабатывает новые сообщения и сохраняет воспоминания."""
 
     lock = _get_user_lock(user_id)
 
@@ -412,8 +436,6 @@ async def process_new_messages(
             if item["role"] == "user"
         ]
 
-        # Если в выборке пока нет пользовательского сообщения,
-        # нет смысла отправлять её модели.
         if not user_messages:
             _set_last_processed_id(user_id, messages[-1]["id"])
             return 0
@@ -424,9 +446,8 @@ async def process_new_messages(
             model=model,
         )
 
-        # Получаем существующие воспоминания для защиты от точных
-        # повторов. Семантическое объединение будет отдельным этапом.
         existing = get_memories(user_id, limit=1000)
+
         existing_contents = {
             _normalize_content(item["content"])
             for item in existing
@@ -453,8 +474,7 @@ async def process_new_messages(
             existing_contents.add(normalized)
             created += 1
 
-        # Указатель обновляется только после успешного ответа модели
-        # и завершения сохранения результатов.
+        # Указатель обновляется только после успешной обработки.
         _set_last_processed_id(user_id, messages[-1]["id"])
 
         logger.info(
@@ -468,17 +488,102 @@ async def process_new_messages(
         return created
 
 
-def _extract_search_terms(query: str) -> List[str]:
-    """Выделяет полезные слова для текущего поиска."""
+def _stem_russian_word(word: str) -> str:
+    """
+    Упрощённо приводит русское слово к основе.
 
-    words = re.findall(r"[^\W_]{3,}", query.casefold(), flags=re.UNICODE)
+    Примеры:
+    конь -> кон
+    коня -> кон
+    лошадь -> лошад
+    лошади -> лошад
+
+    Это не полноценный морфологический анализатор.
+    """
+
+    word = word.casefold().strip()
+
+    if len(word) < 4:
+        return word
+
+    for suffix in RUSSIAN_SUFFIXES:
+        if word.endswith(suffix):
+            stem = word[:-len(suffix)]
+
+            if len(stem) >= 3:
+                return stem
+
+    return word
+
+
+def _extract_search_terms(query: str) -> List[str]:
+    """Выделяет полезные слова и основы для поиска."""
+
+    words = re.findall(
+        r"[^\W_]{3,}",
+        query.casefold(),
+        flags=re.UNICODE,
+    )
 
     result = []
+
     for word in words:
-        if word not in STOP_WORDS and word not in result:
-            result.append(word)
+        if word in STOP_WORDS:
+            continue
+
+        stem = _stem_russian_word(word)
+
+        if stem and stem not in result:
+            result.append(stem)
 
     return result[:8]
+
+
+def _tokenize_content(content: str) -> Set[str]:
+    """Выделяет слова из воспоминания или сводки."""
+
+    # Убираем служебные обозначения областей памяти.
+    content = re.sub(
+        r"\[(USER|STORY|ALIANA)\]",
+        "",
+        content,
+        flags=re.IGNORECASE,
+    )
+
+    words = re.findall(
+        r"[^\W_]{3,}",
+        content.casefold(),
+        flags=re.UNICODE,
+    )
+
+    return {
+        _stem_russian_word(word)
+        for word in words
+        if word
+    }
+
+
+def _score_text(
+    query_terms: List[str],
+    content: str,
+) -> int:
+    """
+    Оценивает совпадение запроса с текстом.
+
+    Возвращает количество совпавших смысловых основ.
+    Нулевой результат означает отсутствие найденной связи.
+    """
+
+    if not query_terms:
+        return 0
+
+    content_terms = _tokenize_content(content)
+
+    return sum(
+        1
+        for term in query_terms
+        if term in content_terms
+    )
 
 
 def retrieve_memories(
@@ -489,51 +594,111 @@ def retrieve_memories(
     """
     Подбирает воспоминания по текущему сообщению.
 
-    Поиск выполняется в Python через casefold(), чтобы корректно
-    обрабатывать русский текст: встроенная SQLite LOWER() не выполняет
-    полноценное преобразование регистра для кириллицы.
+    Важно:
+    если релевантных воспоминаний нет, возвращается пустой список.
+
+    Система больше не подставляет случайные воспоминания только
+    из-за высокой важности или уверенности.
     """
 
     terms = _extract_search_terms(query)
+
+    if not terms:
+        return []
+
     all_memories = get_memories(user_id, limit=1000)
 
-    if terms:
-        scored = []
-        for item in all_memories:
-            content = item["content"].casefold()
-            matched = sum(1 for term in terms if term in content)
-            if matched:
-                scored.append((matched, item))
+    scored: List[Tuple[int, Dict[str, Any]]] = []
 
-        scored.sort(
-            key=lambda pair: (
-                pair[0],
-                pair[1]["importance"],
-                pair[1]["confidence"],
-            ),
-            reverse=True,
+    for item in all_memories:
+        score = _score_text(
+            terms,
+            item["content"],
         )
-        memories = [item for _, item in scored[:limit]]
-    else:
-        memories = sorted(
-            all_memories,
-            key=lambda item: (item["importance"], item["confidence"]),
-            reverse=True,
-        )[:limit]
 
-    # Если совпадений нет, используем наиболее важные воспоминания
-    # как резервный контекст, чтобы не терять ключевые сведения.
-    if not memories:
-        memories = sorted(
-            all_memories,
-            key=lambda item: (item["importance"], item["confidence"]),
-            reverse=True,
-        )[:min(5, limit)]
+        if score > 0:
+            scored.append((score, item))
+
+    scored.sort(
+        key=lambda pair: (
+            pair[0],
+            pair[1]["importance"],
+            pair[1]["confidence"],
+        ),
+        reverse=True,
+    )
+
+    memories = [
+        item
+        for _, item in scored[:limit]
+    ]
 
     if memories:
-        mark_memories_accessed([item["id"] for item in memories])
+        mark_memories_accessed(
+            [item["id"] for item in memories]
+        )
 
     return memories
+
+
+def retrieve_relevant_summaries(
+    user_id: int,
+    query: str,
+    limit: int = 3,
+) -> List[Dict[str, Any]]:
+    """
+    Находит только те сводки, которые связаны с текущим сообщением.
+
+    Последние сводки больше не добавляются автоматически.
+    """
+
+    terms = _extract_search_terms(query)
+
+    if not terms:
+        return []
+
+    summaries = get_latest_summaries(
+        user_id,
+        limit=SUMMARY_SEARCH_LIMIT,
+    )
+
+    scored: List[Tuple[int, Dict[str, Any]]] = []
+
+    for item in summaries:
+        summary_text = item.get("summary", "")
+
+        score = _score_text(
+            terms,
+            summary_text,
+        )
+
+        if score > 0:
+            scored.append((score, item))
+
+    scored.sort(
+        key=lambda pair: (
+            pair[0],
+            pair[1].get("updated_at", ""),
+            pair[1].get("id", 0),
+        ),
+        reverse=True,
+    )
+
+    selected = [
+        item
+        for _, item in scored[:limit]
+    ]
+
+    # Возвращаем выбранные сводки в хронологическом порядке,
+    # если у них есть идентификаторы.
+    selected.sort(
+        key=lambda item: (
+            item.get("created_at", ""),
+            item.get("id", 0),
+        )
+    )
+
+    return selected
 
 
 def build_memory_context(
@@ -542,11 +707,7 @@ def build_memory_context(
     memory_limit: int = DEFAULT_RETRIEVAL_LIMIT,
     summary_limit: int = 3,
 ) -> str:
-    """
-    Формирует текстовый блок памяти для системного контекста AI.
-
-    Возвращает пустую строку, если подходящей информации нет.
-    """
+    """Формирует блок релевантной долговременной памяти."""
 
     memories = retrieve_memories(
         user_id=user_id,
@@ -554,8 +715,9 @@ def build_memory_context(
         limit=memory_limit,
     )
 
-    summaries = get_latest_summaries(
-        user_id,
+    summaries = retrieve_relevant_summaries(
+        user_id=user_id,
+        query=query,
         limit=summary_limit,
     )
 
@@ -564,12 +726,26 @@ def build_memory_context(
 
     sections = [
         "ДОЛГОСРОЧНАЯ ПАМЯТЬ АЛИАНЫ",
-        "Используй эти сведения только если они относятся к текущему разговору.",
-        "Не выдумывай воспоминания и не смешивай реальные факты с сюжетом.",
+        (
+            "Ниже приведены сведения, найденные по теме текущего "
+            "сообщения. Используй их только в подходящем контексте."
+        ),
+        (
+            "USER — реальные сведения о пользователе. "
+            "STORY — события вымышленной истории. "
+            "ALIANA — личный опыт и сведения об Алиане."
+        ),
+        (
+            "Не смешивай эти области памяти. "
+            "Не упоминай воспоминание только ради демонстрации того, "
+            "что ты его помнишь."
+        ),
+        "Если воспоминание не относится к текущей ситуации, "
+        "не используй его в ответе.",
     ]
 
     if memories:
-        sections.append("\nВАЖНЫЕ ВОСПОМИНАНИЯ:")
+        sections.append("\nРЕЛЕВАНТНЫЕ ВОСПОМИНАНИЯ:")
 
         for item in memories:
             sections.append(
@@ -580,9 +756,11 @@ def build_memory_context(
             )
 
     if summaries:
-        sections.append("\nСВОДКИ ПРЕДЫДУЩИХ ДИАЛОГОВ:")
+        sections.append("\nРЕЛЕВАНТНЫЕ СВОДКИ:")
 
-        for item in reversed(summaries):
-            sections.append(f'- {item["summary"]}')
+        for item in summaries:
+            sections.append(
+                f'- {item["summary"]}'
+            )
 
     return "\n".join(sections)
