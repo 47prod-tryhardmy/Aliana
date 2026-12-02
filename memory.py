@@ -27,7 +27,7 @@ def get_db_path() -> Path:
     окружения из .env в main.py.
     """
 
-    data_dir = os.environ.get("DATA_DIR", "/var/data")
+    data_dir = os.environ.get("DATA_DIR", "/app/data")
 
     path = Path(data_dir)
     path.mkdir(parents=True, exist_ok=True)
