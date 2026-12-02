@@ -4,6 +4,7 @@ import asyncio
 import os
 import logging
 
+from memory_manager import init_memory_manager
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
@@ -247,7 +248,8 @@ async def main():
     """Запуск бота."""
 
     init_db()
-
+    init_memory_manager()
+    
     logger.info("Fantasy Novel Bot запущен!")
 
     await dp.start_polling(bot)
